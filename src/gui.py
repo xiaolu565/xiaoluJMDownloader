@@ -5,16 +5,18 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
-from downloader import download, list_chapters
+from PIL import ImageTk
+from downloader import download, list_chapters, preview_album, select_chapters
 from jmcomic import DownloadControl
 from bt_downloader import BTPage
 from ph_downloader import PornhubPage
+from pixiv_page import PixivPage
 from preferences import DEFAULTS, load_settings, normalize_proxy, save_settings, validate_save_name
 
 class App:
     def __init__(self, root):
         self.root=root
-        root.title('xiaoluJMDownloader v1.4')
+        root.title('xiaoluJMDownloader v1.5')
         root.geometry('1000x760')
         root.minsize(950,650)
         self.events=queue.Queue()
@@ -24,6 +26,9 @@ class App:
         self.current=None
         self.counter=0
         self.name_editor = None
+        self.preview_window = None
+        self.preview_job = None
+        self.recent_draws = []
         self.ids=tk.StringVar()
         self.defaults = load_settings()
         self.default_download_dir = Path.home() / 'Downloads' / 'xiaoluJMDownloader'
@@ -40,16 +45,25 @@ class App:
         tabs.add(f, text='JM 下载')
         self.bt = BTPage(tabs)
         self.ph = PornhubPage(tabs)
-        self.apply_bt_defaults()
+        self.pixiv = PixivPage(tabs)
+        self.apply_network_defaults()
         self.apply_download_directory()
         tabs.add(self.bt, text='BT 下载')
         tabs.add(self.ph, text='Pornhub 下载')
+        tabs.add(self.pixiv, text='Pixiv 下载')
         self.build_settings_tab(tabs)
         f.columnconfigure(1,weight=1)
         ttk.Label(f,text='xiaoluJMDownloader',font=('Microsoft YaHei UI',22,'bold')).grid(row=0,column=0,columnspan=3,sticky='w',pady=10)
         for row,label,var in [(1,'漫画 ID',self.ids),(2,'保存位置',self.folder),(3,'代理地址',self.proxy),(5,'章节序号',self.chapters)]:
             ttk.Label(f,text=label).grid(row=row,column=0,padx=(0,15),pady=7,sticky='w')
-            ttk.Entry(f,textvariable=var).grid(row=row,column=1,sticky='ew')
+            entry = ttk.Entry(f,textvariable=var)
+            entry.grid(row=row,column=1,sticky='ew')
+            if row == 1:
+                entry.bind('<Return>', lambda _: self.preview_jm())
+        discovery = ttk.Frame(f)
+        discovery.grid(row=1, column=2, sticky='w', padx=8)
+        ttk.Button(discovery, text='预览漫画…', command=self.preview_jm).pack(side='left')
+        ttk.Button(discovery, text='随机抽选…', command=self.draw_jm).pack(side='left', padx=(5, 0))
         ttk.Checkbutton(f, text='打包为 ZIP', variable=self.pack_zip).grid(row=4,column=0,sticky='w',pady=7)
         self.zip_options = ttk.Frame(f)
         self.zip_options.grid(row=4,column=1,columnspan=2,sticky='w')
@@ -76,6 +90,7 @@ class App:
         self.table.grid(row=9,column=0,columnspan=3,sticky='nsew')
         self.table.bind('<Double-1>', self.edit_save_name)
         self.table.bind('<F2>', self.edit_save_name)
+        self.table.bind('<Double-1>', self.preview_queue_id, add='+')
         f.rowconfigure(9,weight=1)
         self.status=tk.StringVar(value='等待添加任务')
         ttk.Label(f,textvariable=self.status).grid(row=10,column=0,columnspan=3,sticky='w',pady=10)
@@ -86,18 +101,21 @@ class App:
         root.protocol('WM_DELETE_WINDOW',self.close)
         root.after(100,self.poll)
 
-    def apply_bt_defaults(self):
+    def apply_network_defaults(self):
         self.bt.proxy.set(self.defaults['bt_proxy'])
         self.bt.tracker_timeout = self.defaults['bt_tracker_timeout']
         self.bt.start_timeout = self.defaults['bt_start_timeout']
         self.ph.proxy.set(self.defaults['ph_proxy'])
         self.ph.timeout = self.defaults['ph_timeout']
+        self.pixiv.proxy.set(self.defaults['pixiv_proxy'])
+        self.pixiv.timeout = self.defaults['pixiv_timeout']
 
     def apply_download_directory(self):
         directory = self.defaults['download_dir']
         self.folder.set(directory or str(self.default_download_dir))
         self.bt.folder.set(directory or str(self.default_download_dir / 'BT'))
         self.ph.folder.set(directory or str(self.default_download_dir / 'Pornhub'))
+        self.pixiv.folder.set(directory or str(self.default_download_dir / 'Pixiv'))
 
     def build_settings_tab(self, tabs):
         page = ttk.Frame(tabs, padding=24)
@@ -109,10 +127,12 @@ class App:
             ('jm_proxy', 'JM 默认代理'),
             ('bt_proxy', 'BT 默认 HTTP 代理'),
             ('ph_proxy', 'Pornhub 默认代理'),
+            ('pixiv_proxy', 'Pixiv 默认代理'),
             ('jm_timeout', 'JM 单次请求超时（秒）'),
             ('bt_tracker_timeout', 'BT Tracker 请求超时（秒）'),
             ('bt_start_timeout', 'BT 启动等待（秒）'),
             ('ph_timeout', 'Pornhub 单次请求超时（秒）'),
+            ('pixiv_timeout', 'Pixiv 单次请求超时（秒）'),
         ]
         for row, (key, label) in enumerate(fields):
             value = tk.StringVar(value=self.defaults[key])
@@ -156,7 +176,7 @@ class App:
         for key, value in saved.items():
             self.settings_fields[key].set(value)
         self.proxy.set(saved['jm_proxy'])
-        self.apply_bt_defaults()
+        self.apply_network_defaults()
         self.apply_download_directory()
         self.preferences_status.set('设置已保存。')
 
@@ -244,6 +264,11 @@ class App:
     def add(self):
         try:ids,settings=self.parse_ids(),self.settings()
         except ValueError as exc:messagebox.showerror('输入错误',str(exc));return
+        self.add_jm_tasks(ids, settings)
+        self.ids.set('')
+
+    def add_jm_tasks(self, ids, settings):
+        added = 0
         for aid in ids:
             if any(t['id']==aid and t['settings']['destination']==settings['destination'] for t in self.tasks.values()):continue
             self.counter+=1
@@ -253,8 +278,155 @@ class App:
             if settings['pack_zip']:
                 mode = '仅 ZIP' if settings['delete_original'] else 'ZIP + 图片'
             self.table.insert('','end',iid=key,values=(aid,f'{aid}（默认）',settings['image_format'],settings['chapters'],mode,'等待中'))
-        self.ids.set('')
+            added += 1
         if self.running:self.next_task()
+        return added
+
+    def preview_jm(self):
+        try:
+            ids = self.parse_ids()
+            if len(ids) != 1:
+                raise ValueError('预览时请只输入一个漫画 ID。')
+        except ValueError as exc:
+            messagebox.showerror('无法预览', str(exc), parent=self.root)
+            return
+        self.open_jm_preview(ids[0])
+
+    def preview_queue_id(self, event):
+        if self.table.identify_column(event.x) == '#1':
+            task = self.tasks.get(self.table.identify_row(event.y))
+            if task:
+                self.open_jm_preview(task['id'])
+                return 'break'
+
+    def draw_jm(self):
+        self.open_jm_preview(None)
+
+    def open_jm_preview(self, identifier):
+        if self.preview_window is not None:
+            self.preview_window.lift()
+            return
+        if self.preview_job is not None:
+            self.write('上一次预览请求仍在结束，请稍后重试。')
+            return
+        window = tk.Toplevel(self.root)
+        self.preview_window = window
+        window.title('JM 随机抽选' if identifier is None else f'JM 作品预览 · {identifier}')
+        window.transient(self.root)
+        window.bind('<Escape>', lambda _: window.destroy())
+        window.geometry('700x450')
+        window.minsize(585, 365)
+        layout = ttk.Frame(window, padding=15)
+        layout.pack(fill='both', expand=True)
+        layout.columnconfigure(1, weight=1)
+        layout.rowconfigure(1, weight=1)
+        cover = ttk.Label(layout, text='正在加载封面…', width=24, anchor='center')
+        cover.grid(row=0, column=0, rowspan=2, sticky='nsew', padx=(0, 15))
+        heading = ttk.Label(layout, font=('Microsoft YaHei UI', 12, 'bold'), wraplength=400)
+        heading.grid(row=0, column=1, sticky='ew')
+        details = tk.Text(layout, height=8, width=36, wrap='word', state='disabled', relief='flat')
+        details.grid(row=1, column=1, sticky='nsew', pady=(7, 0))
+        status = tk.StringVar(master=window)
+        ttk.Label(layout, textvariable=status, wraplength=560).grid(
+            row=2, column=0, columnspan=2, sticky='w', pady=(9, 3))
+        actions = ttk.Frame(layout)
+        actions.grid(row=3, column=0, columnspan=2, sticky='ew')
+        current = None
+
+        def confirm():
+            if current is None:
+                return
+            try:
+                settings = self.settings()
+                select_chapters(settings['chapters'], current.chapters)
+            except (ValueError, OSError) as exc:
+                status.set(str(exc))
+                return
+            added = self.add_jm_tasks([current.identifier], settings)
+            status.set('已加入下载队列。' if added else '该作品已在此保存目录的队列中。')
+            if added and not self.running:
+                status.set('已加入下载队列。在 JM 下载页点击「开始队列」即可下载。')
+            confirm_button.state(['disabled'])
+
+        confirm_button = ttk.Button(actions, text='确认下载（加入队列）', command=confirm, state='disabled')
+        confirm_button.pack(side='right')
+        ttk.Button(actions, text='关闭', command=window.destroy).pack(side='right', padx=7)
+        again = ttk.Button(actions, text='再抽一次' if identifier is None else '重新加载')
+        again.pack(side='left')
+
+        def set_details(text):
+            details.configure(state='normal')
+            details.delete('1.0', 'end')
+            details.insert('1.0', text)
+            details.configure(state='disabled')
+
+        def load():
+            nonlocal current
+            try:
+                proxy = normalize_proxy(self.proxy.get(), ('http', 'https', 'socks5', 'socks5h'))
+            except ValueError as exc:
+                status.set(str(exc))
+                return
+            timeout = self.defaults['jm_timeout']
+            excluded = tuple(self.recent_draws)
+            current = None
+            heading.configure(text='正在抽选…' if identifier is None else '正在查询…')
+            cover.configure(image='', text='正在加载封面…', width=24)
+            cover.image = None
+            set_details('')
+            status.set('正在从 JM 全部作品的 ID 范围中抽选…' if identifier is None else '')
+            confirm_button.state(['disabled'])
+            again.state(['disabled'])
+
+            def finished(result, error):
+                nonlocal current
+                self.preview_job = None
+                if self.preview_window is not window:
+                    return
+                again.state(['!disabled'])
+                if error:
+                    heading.configure(text='暂时无法加载作品')
+                    cover.configure(text='封面不可用')
+                    status.set(error)
+                    return
+                current = result
+                if identifier is None:
+                    self.recent_draws = [*self.recent_draws[-19:], result.identifier]
+                heading.configure(text=result.title)
+                metadata = [f'作品 ID  {result.identifier}',
+                            f'作者  {"、".join(result.authors) or "未知"}',
+                            f'章节与页数  {result.chapters} 章 / {result.pages} 页',
+                            f'标签  {"、".join(result.tags) or "无"}']
+                if result.description:
+                    metadata.extend(('', result.description))
+                set_details('\n'.join(metadata))
+                if result.cover is not None:
+                    cover.image = ImageTk.PhotoImage(result.cover, master=window)
+                    cover.configure(image=cover.image, text='', width=0)
+                else:
+                    cover.configure(text='封面不可用')
+                confirm_button.state(['!disabled'])
+                status.set('确认后使用 JM 下载页当前的保存和章节设置。')
+
+            def work():
+                try:
+                    result = preview_album(identifier, proxy, request_timeout=timeout, excluded=excluded)
+                    self.events.put(('jm_preview', finished, (result, None)))
+                except Exception as exc:
+                    error = str(exc) if isinstance(exc, ValueError) else 'JM 请求失败，请检查漫画 ID、代理或网络后重试。'
+                    self.events.put(('jm_preview', finished, (None, error)))
+
+            self.preview_job = threading.Thread(target=work, daemon=True)
+            self.preview_job.start()
+
+        def closed(event):
+            if event.widget is window:
+                self.preview_window = None
+
+        window.bind('<Destroy>', closed)
+        again.configure(command=load)
+        load()
+
     def start(self):
         if not self.finish_save_name():
             return
@@ -328,6 +500,8 @@ class App:
             try:kind,key,data=self.events.get_nowait()
             except queue.Empty:break
             if kind=='log':self.write(data)
+            elif kind=='jm_preview':
+                key(*data)
             elif kind=='progress':
                 stage,done,total=data
                 self.bar.configure(value=100*done/total if total else 0)
@@ -355,6 +529,8 @@ class App:
         if self.active:messagebox.showinfo('任务进行中','请先暂停队列并等待当前任务结束。')
         elif self.ph.current is not None:
             messagebox.showinfo('任务进行中', '请中断 Pornhub 当前任务并等待停止后退出。')
+        elif self.pixiv.current is not None:
+            messagebox.showinfo('任务进行中', '请中断 Pixiv 当前任务并等待停止后退出。')
         elif self.bt.confirm_close():
             self.bt.close(self.root.destroy)
 

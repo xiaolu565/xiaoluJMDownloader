@@ -6,8 +6,12 @@ import re
 import shutil
 import tempfile
 import threading
+from dataclasses import dataclass
 from pathlib import Path
+from random import sample
 from urllib.parse import urlsplit
+
+from PIL import Image
 
 class TaskInterrupted(RuntimeError):
     pass
@@ -101,21 +105,84 @@ def select_chapters(spec, count):
     return sorted(selected)
 
 
+def jm_lookup_option(proxy, request_timeout, *, retry_times=5):
+    import jmcomic
+    return jmcomic.JmOption.construct({
+        'log': False,
+        'client': {'retry_times': retry_times,
+                   'postman': {'meta_data': {'timeout': request_timeout,
+                                            'proxies': {'http': proxy, 'https': proxy} if proxy else {}}}},
+    })
+
+
 def list_chapters(album_id, proxy='', notify=print, *, request_timeout=20):
     import jmcomic
     aid = str(album_id).strip().upper().removeprefix('JM')
     if not re.fullmatch(r'[0-9]+', aid):
         raise ValueError('ID 必须是数字')
-    option = jmcomic.JmOption.construct({
-        'log': False,
-        'client': {'postman': {'meta_data': {'timeout': request_timeout, 'proxies': {'http': proxy, 'https': proxy} if proxy else {}}}},
-    })
+    option = jm_lookup_option(proxy, request_timeout)
     with jmcomic.new_downloader(option) as downloader:
         album = downloader.client.get_album_detail(aid)
         rows = [(index, str(photo.id), photo.name) for index, photo in enumerate(album, 1)]
     for index, pid, title in rows:
         notify(f'{index}. [章节 ID {pid}] {title}')
     return rows
+
+
+@dataclass(frozen=True)
+class AlbumPreview:
+    identifier: str
+    title: str
+    authors: tuple[str, ...]
+    tags: tuple[str, ...]
+    chapters: int
+    pages: int
+    description: str
+    cover: Image.Image | None
+
+
+def draw_album(client, excluded):
+    import jmcomic
+    constants = jmcomic.JmMagicConstants
+    latest = client.categories_filter(1, constants.TIME_ALL, constants.CATEGORY_ALL,
+                                      constants.ORDER_BY_LATEST)
+    newest_id = max((int(identifier) for identifier in latest.iter_id()), default=0)
+    if newest_id < 1:
+        raise ValueError('JM 暂时未返回最新作品，无法确定抽选范围。')
+
+    # The public catalogue has a pagination cap, so draw from its ID range instead.
+    skip = set(excluded)
+    for number in sample(range(1, newest_id + 1), min(12, newest_id)):
+        identifier = str(number)
+        if identifier in skip:
+            continue
+        try:
+            album = client.get_album_detail(identifier, allow_redirect=False)
+        except jmcomic.MissingAlbumPhotoException:
+            continue
+        if album.album_id == identifier and album.series_id in ('0', '', identifier):
+            return album
+    raise ValueError('本轮没有抽到可用作品。请点击「再抽一次」。')
+
+
+def preview_album(album_id, proxy='', *, request_timeout=20, excluded=()):
+    """Look up a JM album ID or draw a work across the accessible catalogue."""
+    import jmcomic
+    option = jm_lookup_option(proxy, request_timeout, retry_times=2)
+    with jmcomic.new_downloader(option) as downloader:
+        client = downloader.client
+        album = draw_album(client, excluded) if album_id is None else client.get_album_detail(album_id)
+        cover = None
+        try:
+            cover_url = jmcomic.JmcomicText.get_album_cover_url(album.album_id)
+            with client.get_decoded_image(cover_url, decode_image=False) as image:
+                image.thumbnail((200, 260))
+                cover = image.convert('RGB')
+        except (jmcomic.JmcomicException, OSError, ValueError, Image.DecompressionBombError):
+            # The metadata still supports queueing when the cover server is unavailable.
+            pass
+        return AlbumPreview(str(album.album_id), album.name, tuple(album.authors), tuple(album.tags),
+                            len(album), album.page_count, album.description, cover)
 
 
 def download(album_id, destination, proxy='', password='', notify=print, image_format='jpg',

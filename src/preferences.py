@@ -13,6 +13,8 @@ DEFAULTS = {
     'bt_proxy': '',
     'ph_proxy': '',
     'ph_timeout': 30,
+    'pixiv_proxy': '',
+    'pixiv_timeout': 30,
     'jm_timeout': 20,
     'bt_tracker_timeout': 20,
     'bt_start_timeout': 180,
@@ -65,8 +67,9 @@ def validate_settings(values):
         'jm_proxy': normalize_proxy(values['jm_proxy'], ('http', 'https', 'socks5', 'socks5h')),
         'bt_proxy': normalize_proxy(values['bt_proxy'], ('http',)),
         'ph_proxy': normalize_proxy(values['ph_proxy'], ('http', 'https', 'socks5', 'socks5h')),
+        'pixiv_proxy': normalize_proxy(values['pixiv_proxy'], ('http', 'https', 'socks5', 'socks5h')),
     }
-    for key in ('jm_timeout', 'bt_tracker_timeout', 'bt_start_timeout', 'ph_timeout'):
+    for key in ('jm_timeout', 'bt_tracker_timeout', 'bt_start_timeout', 'ph_timeout', 'pixiv_timeout'):
         value = str(values[key]).strip()
         if not value.isascii() or not value.isdecimal() or len(value) > 4 or not 1 <= int(value) <= 3600:
             raise ValueError('超时时间须为 1–3600 秒之间的整数。')

@@ -1,4 +1,4 @@
-jmcomic==2.7.10
+jmcomic==2.7.15
 pyzipper==0.4.0
 curl_cffi==0.17.1
 commonX==0.6.41
@@ -18,3 +18,7 @@ typing-extensions==4.16.0
 urllib3==2.8.0
 idna==3.22
 charset-normalizer==3.5.3
+pixivpy3==3.7.5
+cloudscraper==1.2.71
+requests-toolbelt==1.0.0
+pyparsing==3.3.3
