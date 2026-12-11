@@ -1,6 +1,6 @@
 import argparse
 import getpass
-import ntpath
+from preferences import validate_save_name
 import os
 import re
 import shutil
@@ -116,14 +116,6 @@ def list_chapters(album_id, proxy='', notify=print, *, request_timeout=20):
     for index, pid, title in rows:
         notify(f'{index}. [章节 ID {pid}] {title}')
     return rows
-
-
-def validate_save_name(value):
-    name = (value or '').strip()
-    if name and (name in ('.', '..') or any(char in name for char in '/\\:')
-                 or ntpath.isreserved(name) or len(name.encode('utf-16-le')) // 2 > 250):
-        raise ValueError('保存名无效：请使用单个 Windows 文件名，且不要以句点结尾或使用系统保留名称')
-    return name
 
 
 def download(album_id, destination, proxy='', password='', notify=print, image_format='jpg',
@@ -278,10 +270,13 @@ def main():
     parser.add_argument('--encrypt', action='store_true', help='交互输入 ZIP 密码')
     parser.add_argument('--format', choices=['png', 'jpg'], default='jpg', help='图片格式，默认 jpg；动图取第一帧')
     parser.add_argument('--chapters', default='all', help='章节序号：all（默认）、1,3 或 2-5')
+    parser.add_argument('--save-name', default='', help='自定义单个任务的保存主名，留空使用 ID')
     parser.add_argument('--list-chapters', action='store_true', help='只列出章节，不下载')
     args = parser.parse_args()
     if args.chapters != 'all' and len(args.ids) != 1:
         parser.error('选择章节时请只填写一个漫画 ID')
+    if args.save_name and len(args.ids) != 1:
+        parser.error('自定义保存名时请只填写一个漫画 ID')
     if not args.list_chapters and not args.output:
         parser.error('下载时需要 -o 保存目录')
     password = ''
@@ -301,14 +296,15 @@ def main():
             if args.list_chapters:
                 list_chapters(aid, args.proxy)
             else:
-                download(aid, args.output, args.proxy, password, image_format=args.format, progress=show_progress, chapters=args.chapters)
+                download(aid, args.output, args.proxy, password, image_format=args.format,
+                         progress=show_progress, chapters=args.chapters, save_name=args.save_name)
         except Exception as exc:
             failed = True
             if isinstance(exc, ValueError):
                 print(f'\n{aid}: {exc}')
                 continue
             if isinstance(exc, FileExistsError):
-                print(f'\n{aid}: 目标已存在，请更换保存目录或移走同 ID 的旧文件。')
+                print(f'\n{aid}: {exc}')
                 continue
             print(f'\n{aid}: 失败（{type(exc).__name__}），请检查 ID、网络、代理与磁盘。已下载文件保留。')
     return 1 if failed else 0

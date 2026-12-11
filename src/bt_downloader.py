@@ -16,9 +16,9 @@ import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from urllib.parse import parse_qs, urlsplit
-from preferences import DEFAULTS, normalize_proxy
+from preferences import DEFAULTS, normalize_proxy, is_reserved_name, validate_save_name
 
 TERMINAL = {'complete', 'error', 'removed'}
 PUBLIC_TRACKERS = ('udp://tracker.opentrackr.org:1337/announce,'
@@ -137,6 +137,29 @@ def bt_options(folder, seed):
             'seed-ratio': '1.0', 'file-allocation': 'none',
             'allow-overwrite': 'false', 'auto-file-renaming': 'false',
             'rpc-save-upload-metadata': 'false'}
+
+
+def bt_output_paths(folder, original, names):
+    targets = {}
+    seen = set()
+    for index, path in original.items():
+        name = names.get(index)
+        target = path.with_name(name + path.suffix) if name else path
+        if name and len(target.name.encode('utf-16-le')) // 2 > 255:
+            raise ValueError(f'“{target.name}”加上扩展名后过长。')
+        normalized = ntpath.normcase(str(target))
+        if normalized in seen:
+            raise ValueError(f'“{target}”与另一个文件的保存路径重复。')
+        seen.add(normalized)
+        absolute = folder / target
+        if not absolute.resolve().is_relative_to(folder) or os.path.lexists(absolute):
+            raise ValueError(f'“{target}”的保存路径已存在或不可用。')
+        targets[index] = target
+    for target in targets.values():
+        if any(ntpath.normcase(str(parent)) in seen for parent in target.parents):
+            raise ValueError(f'“{target}”与另一个文件的保存路径冲突。')
+    return targets
+
 
 def http_proxy(value):
     return normalize_proxy(value, ('http',))
@@ -532,16 +555,19 @@ class BTPage(ttk.Frame):
         if task['state'] != 'paused' or not task['files'] or task['configured']:
             self.status.set('只有已解析且尚未开始的任务可以选择文件。')
             return
-        folder = task['folder']
+        folder = task['folder'].resolve()
         files = task['files']
-        paths = []
+        paths = task.get('original_paths')
         try:
-            for item in files:
-                path = Path(item['path']).resolve()
-                relative = path.relative_to(folder.resolve())
-                if not relative.parts or any(':' in part or ntpath.isreserved(part) for part in relative.parts):
-                    raise ValueError('invalid torrent path')
-                paths.append(relative)
+            if paths is None:
+                paths = {}
+                for item in files:
+                    path = Path(item['path']).relative_to(folder)
+                    if (not path.parts or any(is_reserved_name(part) for part in path.parts)
+                            or not (folder / path).resolve().is_relative_to(folder)):
+                        raise ValueError('invalid torrent path')
+                    paths[item['index']] = path
+                task['original_paths'] = paths
         except (ValueError, OSError):
             message = '种子含有无效的 Windows 文件名或超出保存目录的路径，无法开始下载。'
             self.status.set(message)
@@ -550,46 +576,101 @@ class BTPage(ttk.Frame):
         dialog = tk.Toplevel(self)
         self.files_dialog = dialog
         dialog.bind('<Destroy>', lambda event: self.clear_files_dialog(event, dialog))
-        dialog.title('选择文件')
-        dialog.geometry('720x460')
+        dialog.title('选择文件与保存名')
+        dialog.geometry('780x460')
         dialog.transient(self.winfo_toplevel())
         dialog.grab_set()
         layout = ttk.Frame(dialog, padding=12)
         layout.pack(fill='both', expand=True)
-        ttk.Label(layout, text='选中需要下载的文件，可使用 Ctrl 或 Shift 多选。').pack(anchor='w')
+        ttk.Label(layout, text='Ctrl 或 Shift 多选文件。双击「保存名」可改名，扩展名和所在子目录会保留。').pack(anchor='w')
         files_box = ttk.Frame(layout)
         files_box.pack(fill='both', expand=True, pady=8)
-        listing = ttk.Treeview(files_box, show='headings', columns=('path', 'size'),
+        listing = ttk.Treeview(files_box, show='headings', columns=('path', 'name', 'size'),
                                selectmode='extended')
         listing.heading('path', text='文件')
+        listing.heading('name', text='保存名')
         listing.heading('size', text='大小')
-        listing.column('path', width=520)
+        listing.column('path', width=380)
+        listing.column('name', width=235)
         listing.column('size', width=110, stretch=False)
         scroll = ttk.Scrollbar(files_box, command=listing.yview)
         listing.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right', fill='y')
         listing.pack(side='left', fill='both', expand=True)
-        for item, path in zip(files, paths):
-            listing.insert('', 'end', iid=item['index'], values=(str(path), sizes(item['length'])))
+        names = task.setdefault('save_names', {})
+        for item in files:
+            index = item['index']
+            path = paths[index]
+            name = names.get(index)
+            listing.insert('', 'end', iid=index,
+                           values=(str(path), name + path.suffix if name else '原文件名', sizes(item['length'])))
         listing.selection_set(listing.get_children())
+        listing.focus(listing.get_children()[0])
+        listing.focus_set()
         actions = ttk.Frame(layout)
         actions.pack(fill='x')
 
+        def edit_name(index):
+            if not index or task['busy']:
+                return
+            path = paths[index]
+            try:
+                value = simpledialog.askstring(
+                    '保存名', f'{path.name}\n输入文件主名，留空恢复原文件名。',
+                    initialvalue=names.get(index, ''), parent=dialog)
+            finally:
+                if dialog.winfo_exists():
+                    dialog.grab_set()
+            if value is not None:
+                try:
+                    name = validate_save_name(value)
+                except ValueError as exc:
+                    messagebox.showerror('保存名无效', str(exc), parent=dialog)
+                    return
+                names[index] = name
+                listing.set(index, 'name', name + path.suffix if name else '原文件名')
+            return 'break'
+
+        def double_click(event):
+            if listing.identify_column(event.x) == '#2':
+                return edit_name(listing.identify_row(event.y))
+
+        listing.bind('<Double-1>', double_click)
+        listing.bind('<F2>', lambda _: edit_name(listing.focus()))
+
         def start():
+            if task['busy']:
+                return
             selected = listing.selection()
             if not selected:
                 messagebox.showinfo('选择文件', '至少选择一个文件。', parent=dialog)
                 return
-            dialog.destroy()
+            try:
+                targets = bt_output_paths(folder, paths, names)
+            except (ValueError, OSError, RuntimeError) as exc:
+                messagebox.showerror('保存路径不可用', str(exc), parent=dialog)
+                return
             gid = task['gid']
+            index_overrides = task.setdefault('index_overrides', set())
+            index_overrides.update(index for index in paths if str(paths[index]) != str(targets[index]))
+            options = {'select-file': ','.join(selected)}
+            if index_overrides:
+                options['index-out'] = [f'{index}={targets[index].as_posix()}'
+                                        for index in paths if index in index_overrides]
 
             def command():
-                self.engine.call('changeOption', gid, {'select-file': ','.join(selected)})
+                self.engine.call('changeOption', gid, options)
                 self.engine.call('unpause', gid)
 
-            self.task_command(task, command, lambda: task.update(configured=True, state='waiting'))
+            def started():
+                task.update(configured=True, state='waiting')
+                if dialog.winfo_exists():
+                    dialog.destroy()
+
+            self.task_command(task, command, started)
 
         ttk.Button(actions, text='全部选中', command=lambda: listing.selection_set(listing.get_children())).pack(side='left')
+        ttk.Button(actions, text='修改保存名…', command=lambda: edit_name(listing.focus())).pack(side='left', padx=8)
         ttk.Button(actions, text='开始下载', command=start).pack(side='right')
         ttk.Button(actions, text='取消', command=dialog.destroy).pack(side='right', padx=8)
 

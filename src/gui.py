@@ -5,15 +5,16 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
-from downloader import download, list_chapters, validate_save_name
+from downloader import download, list_chapters
 from jmcomic import DownloadControl
 from bt_downloader import BTPage
-from preferences import DEFAULTS, load_settings, normalize_proxy, save_settings
+from ph_downloader import PornhubPage
+from preferences import DEFAULTS, load_settings, normalize_proxy, save_settings, validate_save_name
 
 class App:
     def __init__(self, root):
         self.root=root
-        root.title('xiaoluJMDownloader v1.3')
+        root.title('xiaoluJMDownloader v1.4')
         root.geometry('1000x760')
         root.minsize(950,650)
         self.events=queue.Queue()
@@ -38,9 +39,11 @@ class App:
         f = ttk.Frame(tabs, padding=20)
         tabs.add(f, text='JM 下载')
         self.bt = BTPage(tabs)
+        self.ph = PornhubPage(tabs)
         self.apply_bt_defaults()
         self.apply_download_directory()
         tabs.add(self.bt, text='BT 下载')
+        tabs.add(self.ph, text='Pornhub 下载')
         self.build_settings_tab(tabs)
         f.columnconfigure(1,weight=1)
         ttk.Label(f,text='xiaoluJMDownloader',font=('Microsoft YaHei UI',22,'bold')).grid(row=0,column=0,columnspan=3,sticky='w',pady=10)
@@ -87,11 +90,14 @@ class App:
         self.bt.proxy.set(self.defaults['bt_proxy'])
         self.bt.tracker_timeout = self.defaults['bt_tracker_timeout']
         self.bt.start_timeout = self.defaults['bt_start_timeout']
+        self.ph.proxy.set(self.defaults['ph_proxy'])
+        self.ph.timeout = self.defaults['ph_timeout']
 
     def apply_download_directory(self):
         directory = self.defaults['download_dir']
         self.folder.set(directory or str(self.default_download_dir))
         self.bt.folder.set(directory or str(self.default_download_dir / 'BT'))
+        self.ph.folder.set(directory or str(self.default_download_dir / 'Pornhub'))
 
     def build_settings_tab(self, tabs):
         page = ttk.Frame(tabs, padding=24)
@@ -102,9 +108,11 @@ class App:
             ('download_dir', '默认下载目录'),
             ('jm_proxy', 'JM 默认代理'),
             ('bt_proxy', 'BT 默认 HTTP 代理'),
+            ('ph_proxy', 'Pornhub 默认代理'),
             ('jm_timeout', 'JM 单次请求超时（秒）'),
             ('bt_tracker_timeout', 'BT Tracker 请求超时（秒）'),
             ('bt_start_timeout', 'BT 启动等待（秒）'),
+            ('ph_timeout', 'Pornhub 单次请求超时（秒）'),
         ]
         for row, (key, label) in enumerate(fields):
             value = tk.StringVar(value=self.defaults[key])
@@ -117,7 +125,7 @@ class App:
         ttk.Label(page, wraplength=750, text=(
             '代理留空使用直连。BT 的 HTTP 代理只用于 HTTP(S) 请求，节点与 DHT 仍直连。\n'
             'BT 启动等待分别计算元数据等待和开始下载后的首批数据等待，不含排队与选文件时间。\n'
-            '默认下载目录用于 JM 和 BT，留空则使用程序原来的下载位置。\n'
+            '默认下载目录用于所有下载页，留空则使用程序原来的下载位置。\n'
             '保存后会填入下载页的目录和代理，新设置用于之后添加的任务。'
         )).grid(row=len(fields), column=0, columnspan=3, sticky='w', pady=16)
         buttons = ttk.Frame(page)
@@ -345,6 +353,8 @@ class App:
         self.root.after(100,self.poll)
     def close(self):
         if self.active:messagebox.showinfo('任务进行中','请先暂停队列并等待当前任务结束。')
+        elif self.ph.current is not None:
+            messagebox.showinfo('任务进行中', '请中断 Pornhub 当前任务并等待停止后退出。')
         elif self.bt.confirm_close():
             self.bt.close(self.root.destroy)
 

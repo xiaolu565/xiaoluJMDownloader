@@ -1,5 +1,7 @@
 import json
 import os
+import ntpath
+import re
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -9,10 +11,23 @@ DEFAULTS = {
     'download_dir': '',
     'jm_proxy': '',
     'bt_proxy': '',
+    'ph_proxy': '',
+    'ph_timeout': 30,
     'jm_timeout': 20,
     'bt_tracker_timeout': 20,
     'bt_start_timeout': 180,
 }
+
+def is_reserved_name(name):
+    return (name.endswith(('.', ' ')) or any(ord(char) < 32 or char in '<>:"/\\|?*' for char in name)
+            or re.fullmatch(r'(CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³])', name.split('.')[0].rstrip(), re.I) is not None)
+
+
+def validate_save_name(value):
+    name = (value or '').strip()
+    if name and (is_reserved_name(name) or len(name.encode('utf-16-le')) // 2 > 250):
+        raise ValueError('保存名过长或包含 Windows 禁用字符、保留名称或末尾句点。')
+    return name
 
 
 def normalize_proxy(value, schemes):
@@ -49,8 +64,9 @@ def validate_settings(values):
         'download_dir': directory,
         'jm_proxy': normalize_proxy(values['jm_proxy'], ('http', 'https', 'socks5', 'socks5h')),
         'bt_proxy': normalize_proxy(values['bt_proxy'], ('http',)),
+        'ph_proxy': normalize_proxy(values['ph_proxy'], ('http', 'https', 'socks5', 'socks5h')),
     }
-    for key in ('jm_timeout', 'bt_tracker_timeout', 'bt_start_timeout'):
+    for key in ('jm_timeout', 'bt_tracker_timeout', 'bt_start_timeout', 'ph_timeout'):
         value = str(values[key]).strip()
         if not value.isascii() or not value.isdecimal() or len(value) > 4 or not 1 <= int(value) <= 3600:
             raise ValueError('超时时间须为 1–3600 秒之间的整数。')

@@ -8,6 +8,12 @@ tmp_ret = collect_all('jmcomic')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
+for package in ('pornhub_api', 'yt_dlp'):
+    package_data, package_binaries, package_imports = collect_all(package)
+    datas += package_data
+    binaries += package_binaries
+    hiddenimports += package_imports
+
 a = Analysis(
     ['src/gui.py'],
     pathex=[],
